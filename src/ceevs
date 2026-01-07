@@ -1,0 +1,222 @@
+#!/bin/zsh
+# ceevs - terminal session receipt printer
+# usage: ceevs <command> [args]
+
+set -e
+
+CEEVS_VERSION="0.1.0"
+RECEIPT_DIR="${RECEIPT_DIR:-$HOME/.receipts}"
+PRINTER_DEVICE="${PRINTER_DEVICE:-/dev/usb/lp0}"
+PAPER_WIDTH="${PAPER_WIDTH:-58}"  # mm, 58 or 80
+
+# ESC/POS commands
+ESC=$'\x1b'
+GS=$'\x1d'
+INIT="${ESC}@"
+CENTER="${ESC}a\x01"
+LEFT="${ESC}a\x00"
+BOLD_ON="${ESC}E\x01"
+BOLD_OFF="${ESC}E\x00"
+CUT="${GS}V\x00"
+FEED="${ESC}d\x03"
+
+# Char width based on paper size
+[[ $PAPER_WIDTH -eq 58 ]] && CHARS=32 || CHARS=48
+
+usage() {
+  cat <<EOF
+ceevs - terminal session receipt printer
+
+Usage: ceevs <command> [options]
+
+Commands:
+  print <file>    Print receipt from session JSONL file
+  watch           Watch for completed sessions and print
+  test            Print a test receipt
+  feed            Feed paper and cut
+  status          Show printer status
+  list            List recent sessions
+
+Options:
+  -d, --device    Printer device (default: /dev/usb/lp0)
+  -w, --width     Paper width in mm: 58 or 80 (default: 58)
+  -h, --help      Show this help
+  -v, --version   Show version
+
+EOF
+}
+
+format_receipt() {
+  local session_file="$1"
+  local output=""
+
+  # Header
+  output+="${INIT}${CENTER}${BOLD_ON}"
+  output+="SESSION RECEIPT\n"
+  output+="${BOLD_OFF}"
+
+  # Parse session
+  local start_ts=$(jq -r 'select(.event=="session_start") | .timestamp' "$session_file" | head -1)
+  local user_host="${USER}@${HOST:-$(hostname)}"
+  local pwd=$(jq -r 'select(.event=="session_start") | .pwd' "$session_file" | head -1)
+
+  output+="$(date -d "$start_ts" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$start_ts")\n"
+  output+="${user_host}\n"
+  output+="$(printf '─%.0s' {1..$CHARS})\n"
+  output+="${LEFT}"
+
+  # Commands
+  local cmd_count=0
+  local error_count=0
+
+  while IFS= read -r line; do
+    local cmd=$(echo "$line" | jq -r '.typed // .cmd')
+    local exit_code=$(echo "$line" | jq -r '.exit')
+
+    # Truncate command if too long
+    [[ ${#cmd} -gt $((CHARS - 4)) ]] && cmd="${cmd:0:$((CHARS - 7))}..."
+
+    # Format: > cmd                exit
+    local padding=$((CHARS - ${#cmd} - 4))
+    [[ $padding -lt 1 ]] && padding=1
+
+    output+="> ${cmd}$(printf ' %.0s' {1..$padding})${exit_code}\n"
+
+    ((cmd_count++))
+    [[ $exit_code -ne 0 ]] && ((error_count++))
+  done < <(jq -c 'select(.event=="cmd")' "$session_file")
+
+  # Summary (if exists)
+  local summary_file="${RECEIPT_DIR}/summaries/$(basename "$session_file" .jsonl)-summary.md"
+  if [[ -f "$summary_file" ]]; then
+    output+="$(printf '─%.0s' {1..$CHARS})\n"
+    output+="${BOLD_ON}SUMMARY${BOLD_OFF}\n"
+    output+="$(cat "$summary_file" | head -5 | fold -w $CHARS)\n"
+  fi
+
+  # Footer
+  output+="$(printf '─%.0s' {1..$CHARS})\n"
+  output+="${cmd_count} commands | ${error_count} errors\n"
+  output+="${CENTER}* * *\n"
+  output+="${FEED}${CUT}"
+
+  echo -e "$output"
+}
+
+cmd_print() {
+  local file="$1"
+
+  [[ -z "$file" ]] && { echo "Usage: ceevs print <session-file>"; exit 1; }
+  [[ ! -f "$file" ]] && { echo "File not found: $file"; exit 1; }
+
+  if [[ -c "$PRINTER_DEVICE" ]] || [[ -e "$PRINTER_DEVICE" ]]; then
+    format_receipt "$file" > "$PRINTER_DEVICE"
+    echo "Printed: $file"
+  else
+    echo "Printer not found at $PRINTER_DEVICE"
+    echo "Preview:"
+    format_receipt "$file" | cat -v
+  fi
+}
+
+cmd_test() {
+  local test_receipt="${INIT}${CENTER}${BOLD_ON}"
+  test_receipt+="CEEVS TEST\n"
+  test_receipt+="${BOLD_OFF}"
+  test_receipt+="$(date '+%Y-%m-%d %H:%M:%S')\n"
+  test_receipt+="$(printf '─%.0s' {1..$CHARS})\n"
+  test_receipt+="If you can read this,\n"
+  test_receipt+="your printer works!\n"
+  test_receipt+="$(printf '─%.0s' {1..$CHARS})\n"
+  test_receipt+="Paper width: ${PAPER_WIDTH}mm\n"
+  test_receipt+="Char width: ${CHARS}\n"
+  test_receipt+="${CENTER}* * *\n"
+  test_receipt+="${FEED}${CUT}"
+
+  if [[ -c "$PRINTER_DEVICE" ]] || [[ -e "$PRINTER_DEVICE" ]]; then
+    echo -e "$test_receipt" > "$PRINTER_DEVICE"
+    echo "Test receipt printed"
+  else
+    echo "Printer not found at $PRINTER_DEVICE"
+    echo "Preview:"
+    echo -e "$test_receipt" | cat -v
+  fi
+}
+
+cmd_watch() {
+  echo "Watching ${RECEIPT_DIR}/sessions/ for new receipts..."
+  echo "Press Ctrl+C to stop"
+
+  if command -v inotifywait &>/dev/null; then
+    inotifywait -m -e close_write "${RECEIPT_DIR}/sessions/" 2>/dev/null |
+    while read dir action file; do
+      # Only print on session_end
+      if grep -q '"event":"session_end"' "${dir}${file}" 2>/dev/null; then
+        echo "Session complete: $file"
+        cmd_print "${dir}${file}"
+      fi
+    done
+  elif command -v fswatch &>/dev/null; then
+    fswatch -0 "${RECEIPT_DIR}/sessions/" |
+    while IFS= read -r -d '' file; do
+      if grep -q '"event":"session_end"' "$file" 2>/dev/null; then
+        echo "Session complete: $(basename "$file")"
+        cmd_print "$file"
+      fi
+    done
+  else
+    echo "Error: inotifywait or fswatch required for watch mode"
+    exit 1
+  fi
+}
+
+cmd_feed() {
+  if [[ -c "$PRINTER_DEVICE" ]] || [[ -e "$PRINTER_DEVICE" ]]; then
+    echo -e "${FEED}${CUT}" > "$PRINTER_DEVICE"
+    echo "Paper fed and cut"
+  else
+    echo "Printer not found at $PRINTER_DEVICE"
+  fi
+}
+
+cmd_list() {
+  echo "Recent sessions:"
+  ls -lt "${RECEIPT_DIR}/sessions/"*.jsonl 2>/dev/null | head -10 |
+  while read line; do
+    local file=$(echo "$line" | awk '{print $NF}')
+    local count=$(jq -c 'select(.event=="cmd")' "$file" 2>/dev/null | wc -l)
+    echo "  $(basename "$file") ($count commands)"
+  done
+}
+
+cmd_status() {
+  echo "Printer device: $PRINTER_DEVICE"
+  if [[ -c "$PRINTER_DEVICE" ]]; then
+    echo "Status: Connected (char device)"
+  elif [[ -e "$PRINTER_DEVICE" ]]; then
+    echo "Status: Connected"
+  else
+    echo "Status: Not found"
+  fi
+  echo "Paper width: ${PAPER_WIDTH}mm (${CHARS} chars)"
+  echo "Receipt dir: $RECEIPT_DIR"
+}
+
+# Parse args
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -d|--device) PRINTER_DEVICE="$2"; shift 2 ;;
+    -w|--width) PAPER_WIDTH="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "ceevs $CEEVS_VERSION"; exit 0 ;;
+    print) shift; cmd_print "$@"; exit 0 ;;
+    test) cmd_test; exit 0 ;;
+    watch) cmd_watch; exit 0 ;;
+    feed) cmd_feed; exit 0 ;;
+    list) cmd_list; exit 0 ;;
+    status) cmd_status; exit 0 ;;
+    *) echo "Unknown command: $1"; usage; exit 1 ;;
+  esac
+done
+
+usage
